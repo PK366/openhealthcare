@@ -25,7 +25,11 @@ concurrency:
 jobs:
   build-and-deploy:
     name: Build and deploy UAT frontends
-    runs-on: ubuntu-24.04
+    if: >-
+      github.repository == 'PK366/openhealthcare' &&
+      github.ref == 'refs/heads/staging' &&
+      (github.event_name != 'workflow_dispatch' || inputs.ref == 'staging')
+    runs-on: [self-hosted, linux, x64, uat-deploy]
     timeout-minutes: 90
     environment:
       name: UAT
@@ -223,7 +227,7 @@ jobs:
               "$UAT_USER@$UAT_HOST:$REMOTE_STAGE/$component/"
           done
 
-      - name: Backup and deploy static frontends with rollback
+      - name: Deploy static frontends using restricted UAT helper
         env:
           UAT_HOST: ${{ vars.UAT_HOST }}
           UAT_USER: ${{ vars.UAT_USER }}
@@ -232,76 +236,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          ssh -p "$UAT_PORT" \
-            -o BatchMode=yes \
-            -o StrictHostKeyChecking=yes \
-            "$UAT_USER@$UAT_HOST" \
-            "bash -s -- '$GITHUB_RUN_ID'" <<'REMOTE_SCRIPT'
-          set -Eeuo pipefail
-
-          RUN_ID="$1"
-          BASE="/opt/openhealthcare"
-          STAGE="$BASE/.uat-staging/$RUN_ID"
-          BACKUP="$BASE/.uat-backups/$RUN_ID"
-
-          declare -A TARGETS=(
-            [frontend]="$BASE/frontend/build"
-            [care_eka_scribe_fe]="$BASE/care_eka_scribe_fe"
-            [care_excalidraw_fe]="$BASE/care_excalidraw_fe"
-          )
-
-          COMPONENTS=(frontend care_eka_scribe_fe care_excalidraw_fe)
-
-          for component in "${COMPONENTS[@]}"; do
-            test -d "${TARGETS[$component]}" || {
-              echo "Missing live target: ${TARGETS[$component]}"
-              exit 1
-            }
-            test -d "$STAGE/$component" || {
-              echo "Missing staged component: $STAGE/$component"
-              exit 1
-            }
-          done
-
-          mkdir -p "$BACKUP"
-
-          # Back up every live directory before changing any live file.
-          for component in "${COMPONENTS[@]}"; do
-            mkdir -p "$BACKUP/$component"
-            cp -a "${TARGETS[$component]}/." "$BACKUP/$component/"
-          done
-
-          rollback() {
-            rc=$?
-            trap - ERR
-            echo "Deployment failed (exit $rc). Restoring previous static files..."
-            for component in "${COMPONENTS[@]}"; do
-              if [ -d "$BACKUP/$component" ]; then
-                rsync -a --delete \
-                  "$BACKUP/$component/" \
-                  "${TARGETS[$component]}/" || \
-                  echo "WARNING: rollback failed for $component"
-              fi
-            done
-            exit "$rc"
-          }
-          trap rollback ERR
-
-          # Deliberately do not use --delete on the first deployment.
-          # This preserves any uninspected files already present in live directories.
-          for component in "${COMPONENTS[@]}"; do
-            rsync -rlt --no-perms --no-owner --no-group \
-              "$STAGE/$component/" \
-              "${TARGETS[$component]}/"
-          done
-
-          # Basic on-disk smoke checks; no backend, DB, or systemd changes.
-          test -s "${TARGETS[frontend]}/index.html"
-          test -s "${TARGETS[care_eka_scribe_fe]}/assets/remoteEntry.js"
-          test -s "${TARGETS[care_excalidraw_fe]}/assets/remoteEntry.js"
-
-          trap - ERR
-          echo "Static frontend deployment completed (ABDM preserved unchanged)."
-          echo "Backup retained at: $BACKUP"
-          rm -rf -- "$STAGE"
-          REMOTE_SCRIPT
+          printf '%s\n' "$GITHUB_RUN_ID" |
+            ssh -p "$UAT_PORT" \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes \
+              "$UAT_USER@$UAT_HOST" \
+              "sudo -n /usr/local/sbin/ohc-deploy-uat"
